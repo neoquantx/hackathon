@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AuraNav Prototype</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+    
+    <style>
+        /* High-Contrast Dark Mode UI for Accessibility */
+        body {
+            background-color: #121212;
+            color: #ffffff;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+        h1 {
+            color: #FFD700; /* High contrast yellow */
+            text-align: center;
+            margin-bottom: 5px;
+        }
+        p { text-align: center; font-size: 1.2rem; margin-bottom: 20px; }
+        
+        #video-container {
+            position: relative;
+            width: 90%;
+            max-width: 600px;
+            border: 4px solid #FFD700;
+            border-radius: 10px;
+            overflow: hidden;
+            background: #000;
+        }
+        
+        video {
+            width: 100%;
+            display: block;
+        }
+        
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        button {
+            margin-top: 20px;
+            background-color: #FFD700;
+            color: #121212;
+            border: none;
+            padding: 15px 30px;
+            font-size: 1.5rem;
+            font-weight: bold;
+            border-radius: 50px;
+            cursor: pointer;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+        button:active { transform: scale(0.95); }
+        
+        #status { margin-top: 15px; font-weight: bold; color: #00E676; }
+    </style>
+</head>
+<body>
+
+    <h1>AuraNav</h1>
+    <p>Spatial Vision Guide</p>
+
+    <div id="video-container">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+    </div>
+
+    <button id="start-btn">Start Navigation</button>
+    <div id="status">Waiting to start...</div>
+
+    <script>
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('overlay');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('start-btn');
+        const statusDiv = document.getElementById('status');
+
+        let model = null;
+        let isNavigating = false;
+        let lastSpokenTime = 0;
+        let lastSpokenObject = "";
+        let detectedObjects = []; // Track currently detected objects
+        let detectionLoopId = null;
+
+        // 1. Load the AI Model
+        async function loadModel() {
+            statusDiv.innerText = "Loading AI Model (please wait)...";
+            model = await cocoSsd.load();
+            statusDiv.innerText = "AI Ready. Press Start.";
+        }
+
+        // 2. Start the Camera
+        async function setupCamera() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                alert("Browser API navigator.mediaDevices.getUserMedia not available");
+                return;
+            }
+            
+            // Prefer the back camera of the smartphone
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'environment' }
+            });
+            
+            video.srcObject = stream;
+            
+            return new Promise((resolve) => {
+                video.onloadedmetadata = () => {
+                    // Make canvas match video dimensions
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    resolve(video);
+                };
+            });
+        }
+
+        // 3. Text to Speech Engine
+        function speak(text, objectLabel = "") {
+            if (!isNavigating) return;
+
+            // Prevent spamming the user with audio
+            const now = Date.now();
+            if (objectLabel && objectLabel === lastSpokenObject && (now - lastSpokenTime) < 3000) {
+                return; // Don't repeat the same object within 3 seconds
+            }
+
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.rate = 1.1; // Slightly faster for efficiency
+            window.speechSynthesis.speak(utterance);
+            
+            lastSpokenObject = objectLabel || text;
+            lastSpokenTime = now;
+        }
+
+        // Helper: Determine object position on screen (left/center/right)
+        function getObjectPosition(x, width, canvasWidth) {
+            const objectCenter = x + width / 2;
+            const centerThird = canvasWidth / 3;
+            
+            if (objectCenter < centerThird) {
+                return "LEFT";
+            } else if (objectCenter > centerThird * 2) {
+                return "RIGHT";
+            } else {
+                return "CENTER";
+            }
+        }
+
+        // Helper: Estimate distance based on object size
+        function estimateDistance(width, height, canvasWidth, canvasHeight) {
+            const objectArea = (width * height) / (canvasWidth * canvasHeight);
+            if (objectArea > 0.15) return "VERY CLOSE";
+            if (objectArea > 0.08) return "CLOSE";
+            if (objectArea > 0.03) return "NEAR";
+            return "FAR";
+        }
+
+        // Helper: Get vertical position (top/middle/bottom)
+        function getVerticalPosition(y, height, canvasHeight) {
+            const objectCenter = y + height / 2;
+            const thirdHeight = canvasHeight / 3;
+            
+            if (objectCenter < thirdHeight) {
+                return "TOP";
+            } else if (objectCenter > thirdHeight * 2) {
+                return "BOTTOM";
+            } else {
+                return "MIDDLE";
+            }
+        }
+
+        // 4. The Main Loop (Vision -> AI -> Speech)
+        async function detectFrame() {
+            if (!isNavigating) return;
+
+            // Run the AI on the current video frame
+            const predictions = await model.detect(video);
+
+            // Navigation may have been stopped while detection was running
+            if (!isNavigating) return;
+
+            // Clear the previous drawings
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            detectedObjects = []; // Reset detected objects for this frame
+
+            predictions.forEach(prediction => {
+                // Detect all objects with 30% confidence (much lower for comprehensive detection)
+                if (prediction.score > 0.3) {
+                    const [x, y, width, height] = prediction.bbox;
+                    const label = prediction.class;
+                    const confidence = (prediction.score * 100).toFixed(1);
+
+                    // Get spatial details
+                    const horizontalPos = getObjectPosition(x, width, canvas.width);
+                    const verticalPos = getVerticalPosition(y, height, canvas.height);
+                    const distance = estimateDistance(width, height, canvas.width, canvas.height);
+
+                    detectedObjects.push({
+                        label,
+                        horizontalPos,
+                        verticalPos,
+                        distance,
+                        confidence,
+                        x, y, width, height
+                    });
+
+                    // Draw the box - color coded by confidence
+                    if (prediction.score > 0.7) {
+                        ctx.strokeStyle = "#00E676"; // Green - high confidence
+                    } else if (prediction.score > 0.5) {
+                        ctx.strokeStyle = "#FFD700"; // Yellow - medium confidence
+                    } else {
+                        ctx.strokeStyle = "#FF6B6B"; // Red - lower confidence
+                    }
+                    ctx.lineWidth = 4;
+                    ctx.strokeRect(x, y, width, height);
+
+                    // Draw the label with confidence percentage
+                    ctx.fillStyle = ctx.strokeStyle;
+                    ctx.font = "24px Arial";
+                    ctx.fillText(`${label} (${confidence}%)`, x, y > 20 ? y - 5 : 20);
+
+                    // Draw position info
+                    ctx.font = "16px Arial";
+                    ctx.fillText(`${horizontalPos} | ${verticalPos}`, x, y > 40 ? y - 25 : 40);
+                    ctx.fillText(`${distance}`, x, y > 60 ? y - 45 : 60);
+
+                    // Speak detailed information with side and distance
+                    const detailMessage = `${distance} ${label} on your ${horizontalPos} at ${verticalPos}`;
+                    speak(detailMessage, label);
+                }
+            });
+
+            // Loop infinitely
+            detectionLoopId = requestAnimationFrame(detectFrame);
+        }
+
+        // 5. Button Click Handler
+        startBtn.addEventListener('click', async () => {
+            if (!model) {
+                alert("Please wait for AI to load.");
+                return;
+            }
+            
+            if (!isNavigating) {
+                statusDiv.innerText = "Requesting Camera Access...";
+                await setupCamera();
+                video.play();
+                isNavigating = true;
+                startBtn.innerText = "Stop Navigation";
+                startBtn.style.backgroundColor = "#ff5252";
+                statusDiv.innerText = "Scanning environment...";
+                
+                // Unlock audio engine (browsers require user interaction to speak)
+                speak("Aura Nav online."); 
+                
+                detectFrame();
+            } else {
+                isNavigating = false;
+                if (detectionLoopId !== null) {
+                    cancelAnimationFrame(detectionLoopId);
+                    detectionLoopId = null;
+                }
+                window.speechSynthesis.cancel();
+                if (video.srcObject) {
+                    video.srcObject.getTracks().forEach(track => track.stop()); // Turn off camera
+                    video.srcObject = null;
+                }
+                startBtn.innerText = "Start Navigation";
+                startBtn.style.backgroundColor = "#FFD700";
+                statusDiv.innerText = "AI Ready. Press Start.";
+                ctx.clearRect(0, 0, canvas.width, canvas.height); // clear canvas
+            }
+        });
+
+        // Initialize
+        loadModel();
+
+    </script>
+</body>
+</html>
